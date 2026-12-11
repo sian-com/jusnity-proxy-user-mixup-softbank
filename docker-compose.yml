@@ -1,0 +1,42 @@
+name: jusnity-lab-d140-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_line_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_line_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_api:lab_api_demo_pass@db:5432/lab_line_portal
+    depends_on:
+      db:
+        condition: service_healthy
+    # 設定漏れ：プロキシを通らずにバックエンドへ直接届くポートがホスト側に開いたままになっている
+    ports:
+      - "127.0.0.1:${LAB_DIRECT_PORT:-23441}:8000"
+
+  proxy:
+    build: ./proxy
+    environment:
+      PROXY_DATABASE_URL: postgresql://lab_proxy:lab_proxy_demo_pass@db:5432/lab_line_portal
+      LAB_UPSTREAM: http://api:8000
+      # 回線属性の照会や上流への接続準備にかかる時間（ミリ秒）。同時の要求が重なりやすい状態を模す
+      LAB_PROXY_HOLD_MS: "120"
+    depends_on:
+      db:
+        condition: service_healthy
+      api:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${LAB_PORT:-23440}:8080"
