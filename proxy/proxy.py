@@ -3,10 +3,11 @@
 端末が送る回線の鍵（X-Lab-Sim-Key）から回線を引き、バックエンドへ X-Lab-Line-Id を付けて中継する。
 
 - 層1（識別）：回線と要求番号は、その要求の処理の中だけの変数に置く（要求をまたいで共有しない）。
-- 層2（整合性）：応答の本文の subject_line_id とヘッダー（X-Lab-Subject-Line・X-Lab-Request-Id）が、
+- 層2（整合性）：応答の本文（subject_line_id・request_id）とヘッダー（X-Lab-Subject-Line・X-Lab-Request-Id）が、
   要求に付けた回線・要求番号と一致するときだけ中身を返す。違えば 502 で止める。
 - 層3（監視）：不一致を見つけたら、個人情報を含めずに lab_proxy_alerts へ記録し、ログに ALERT を出す。
 - 層4（構成）：利用者が送った x-lab-* ヘッダーは中継しない（回線の鍵はプロキシの中だけで使う）。
+  中継先のパスも許可リスト（/api/me/contract）だけに絞る。
 """
 import json
 import os
@@ -27,7 +28,17 @@ HOLD_SECONDS = float(os.environ.get("LAB_PROXY_HOLD_MS", "120")) / 1000.0
 SERVICE = "jusnity-line-portal-lab"
 VARIANT = "hardened-solution"
 NO_STORE = {"Cache-Control": "no-store"}
+ALLOWED_PATHS = frozenset({"me/contract"})
 _SAFE_TOKEN = re.compile(r"[^A-Za-z0-9_.:/-]")
+_LINE_ID_RE = re.compile(r"^L-\d{4}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -44,32 +55,79 @@ def resolve_line(sim_key: str):
 def fetch_upstream(path: str, headers: dict):
     req = urllib.request.Request(f"{UPSTREAM}{path}", headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with _OPENER.open(req, timeout=10) as r:
             return r.status, r.read(), r.headers
     except urllib.error.HTTPError as e:
         return e.code, e.read(), e.headers
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None, b"", {}
 
 
 def _short(value) -> str | None:
-    """記録に残す値は識別子だけにする（長さと文字を絞る）。"""
+    """記録に残すパスや種別の文字と長さを絞る。"""
     if value is None:
         return None
     return _SAFE_TOKEN.sub("?", str(value))[:40]
 
 
-def record_alert(request_id: str, expected_line: str, returned_line, path: str) -> None:
-    # 層3：個人情報（氏名・住所・電話番号・請求額など）は入れない。識別子とパスだけを残す
+def _safe_line_id(value) -> str:
+    """回線 ID 形式（L-xxxx）に合わない値は丸め、万一の個人情報混入を防ぐ。"""
+    if isinstance(value, str) and _LINE_ID_RE.fullmatch(value):
+        return value
+    return "<invalid>"
+
+
+def check_consistency(expected_line: str, request_id: str, body: bytes, headers) -> tuple[bool, str | None, str | None]:
+    """応答の本文とヘッダーが要求の回線・要求番号と一致するか検証する。
+
+    戻り値: (一致したか, alert_kind, 記録用の returned_line_id トークン)
+    """
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        data = None
+    body_subject = data.get("subject_line_id") if isinstance(data, dict) else None
+    body_request_id = data.get("request_id") if isinstance(data, dict) else None
+    h = {k.lower(): v for k, v in headers.items()} if headers is not None else {}
+    header_subject = h.get("x-lab-subject-line")
+    echoed_id = h.get("x-lab-request-id")
+
+    line_mismatch = body_subject != expected_line or header_subject != expected_line
+    req_id_mismatch = echoed_id != request_id or body_request_id != request_id
+
+    if line_mismatch:
+        raw_returned = body_subject if body_subject != expected_line else header_subject
+        return False, "identity_mismatch", _safe_line_id(raw_returned)
+    if req_id_mismatch:
+        return False, "request_id_mismatch", "<request_id_mismatch>"
+    return True, None, None
+
+
+def record_alert(
+    request_id: str,
+    expected_line: str,
+    returned_line: str,
+    path: str,
+    alert_kind: str = "identity_mismatch",
+) -> None:
+    # 層3：個人情報（氏名・住所・電話番号・生年月日・請求額など）は入れない。識別子とパスだけを残す
+    kind_token = _short(alert_kind) or "identity_mismatch"
+    expected_token = _safe_line_id(expected_line)
+    returned_token = (
+        returned_line if returned_line in ("<invalid>", "<request_id_mismatch>") else _safe_line_id(returned_line)
+    )
+    path_token = _short(path)
     try:
         with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
             conn.execute(
                 "INSERT INTO lab_proxy_alerts (alert_kind, request_id, expected_line_id, returned_line_id, request_path) "
-                "VALUES ('identity_mismatch', %s, %s, %s, %s)",
-                (request_id, _short(expected_line), _short(returned_line), _short(path)),
+                "VALUES (%s, %s, %s, %s, %s)",
+                (kind_token, request_id, expected_token, returned_token, path_token),
             )
     except psycopg.Error as e:
         print(f"ALERT_STORE_FAILED request_id={request_id} sqlstate={e.sqlstate}", flush=True)
     print(
-        f"ALERT identity_mismatch request_id={request_id} expected={_short(expected_line)} returned={_short(returned_line)}",
+        f"ALERT {kind_token} request_id={request_id} expected={expected_token} returned={returned_token}",
         flush=True,
     )
 
@@ -79,7 +137,7 @@ def ready():
     upstream_ready = False
     seeded = 0
     try:
-        with urllib.request.urlopen(f"{UPSTREAM}/ready", timeout=3) as r:
+        with _OPENER.open(f"{UPSTREAM}/ready", timeout=3) as r:
             d = json.loads(r.read().decode("utf-8"))
             seeded = int(d.get("subscribers_seeded", 0))
             upstream_ready = d.get("service") == "jusnity-line-portal-lab-api"
@@ -95,6 +153,11 @@ def ready():
 
 @app.get("/api/{path:path}")
 def forward(path: str, request: Request):
+    # 層4：許可リストにないパスや生パスに余計なエンコード/正規化を含む要求は上流へ中継しない
+    raw_path = request.scope.get("raw_path")
+    if path not in ALLOWED_PATHS or (raw_path and raw_path != f"/api/{path}".encode("ascii")):
+        return JSONResponse({"detail": "not_found"}, status_code=404, headers=NO_STORE)
+
     sim_key = request.headers.get("x-lab-sim-key", "").strip()
     line_id = resolve_line(sim_key) if sim_key else None
     if not line_id:
@@ -106,22 +169,20 @@ def forward(path: str, request: Request):
 
     # 層4：中継するヘッダーはプロキシが決めたものだけ。利用者の x-lab-* は重ねない
     upstream_headers = {"x-lab-line-id": line_id, "x-lab-request-id": request_id}
+    upstream_path = f"/api/{path}"
 
-    query = f"?{request.url.query}" if request.url.query else ""
-    status, body, headers = fetch_upstream(f"/api/{path}{query}", upstream_headers)
+    status, body, headers = fetch_upstream(upstream_path, upstream_headers)
+    if status is None:
+        return JSONResponse({"detail": "upstream_unavailable"}, status_code=502, headers=NO_STORE)
+    if 300 <= status < 400:
+        return JSONResponse({"detail": "upstream_unexpected_redirect"}, status_code=502, headers=NO_STORE)
+
     ctype = headers.get("content-type", "application/json")
-
-    if status == 200:
-        # 層2：要求データ（回線・要求番号）と応答データ（誰の情報か・要求番号）を照らし合わせる
-        try:
-            data = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            data = None
-        body_subject = data.get("subject_line_id") if isinstance(data, dict) else None
-        header_subject = headers.get("x-lab-subject-line")
-        echoed_id = headers.get("x-lab-request-id")
-        if body_subject != line_id or header_subject != line_id or echoed_id != request_id:
-            record_alert(request_id, line_id, body_subject if body_subject != line_id else header_subject, f"/api/{path}")
+    if 200 <= status < 300:
+        # 層2：要求データ（回線・要求番号）と応答データ（本文とヘッダー）を照らし合わせる
+        ok, alert_kind, returned_token = check_consistency(line_id, request_id, body, headers)
+        if not ok:
+            record_alert(request_id, line_id, returned_token or "<invalid>", upstream_path, alert_kind=alert_kind or "identity_mismatch")
             return JSONResponse({"detail": "identity_consistency_check_failed"}, status_code=502, headers=NO_STORE)
 
     return Response(content=body, status_code=status, media_type=ctype, headers=NO_STORE)

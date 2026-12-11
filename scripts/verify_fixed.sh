@@ -3,7 +3,9 @@
 # 1件でも期待と違えば終了コード 1 で止まる。最後に ALL FIXED VERIFICATION CHECKS PASSED を出す。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+if [[ ! -f docker-compose.yml ]]; then
+  cd "$(dirname "$0")/.."
+fi
 PORT="${LAB_PORT:-23440}"
 DIRECT_PORT="${LAB_DIRECT_PORT:-23441}"
 BASE_URL="http://127.0.0.1:${PORT}"
@@ -11,7 +13,7 @@ BASE_URL="http://127.0.0.1:${PORT}"
 TMP_DIR="$(mktemp -d)"
 
 psql_q() {
-  docker compose exec -T db psql -U postgres -d lab_line_portal -v ON_ERROR_STOP=1 -q -t -A -c "$1"
+  docker compose exec -T db psql -U postgres -d lab_line_portal -v ON_ERROR_STOP=1 -q -t -A -c "$1" </dev/null
 }
 
 restore_routes() {
@@ -36,16 +38,30 @@ fi
 
 # この実行だけの目印：請求額を毎回変える（前回の応答や記録の残りを合格と数えないため）
 MARK_BASE=$(( (RANDOM % 8000) + 1000 ))
-updated="$(psql_q "UPDATE lab_subscribers SET bill_amount = ${MARK_BASE} + subscriber_id * 101 RETURNING subscriber_id;" | wc -l | /usr/bin/tr -d ' ')"
+updated="$(psql_q "UPDATE lab_subscribers SET bill_amount = ${MARK_BASE} + subscriber_id * 101 RETURNING subscriber_id;" | wc -l | tr -d ' ')"
 if [[ "$updated" != "8" ]]; then
   echo "FAIL: could not set per-run bill markers (updated=${updated})" >&2
   exit 1
 fi
 start_alert_id="$(psql_q "SELECT coalesce(max(alert_id), 0) FROM lab_proxy_alerts;")"
+start_alert_logs="$(docker compose logs --no-color proxy 2>/dev/null | grep -c 'ALERT identity_mismatch' || true)"
 
 echo "=== [1] Layer 1 (identity): 40 concurrent requests each receive only their own line's contract ==="
 python3 - "$BASE_URL" "$MARK_BASE" <<'PY'
-import json, sys, threading, urllib.error, urllib.request
+import json, subprocess, sys, threading, time, urllib.error, urllib.request
+
+# LAB_PROXY_HOLD_MS が main と同じ 120ms 相当のまま維持されていることをコンテナ環境変数でも確認する
+proxy_cid = subprocess.check_output(["docker", "compose", "ps", "-q", "proxy"], text=True).strip()
+if not proxy_cid:
+    sys.exit("FAIL: proxy container not found")
+info = json.loads(subprocess.check_output(["docker", "inspect", proxy_cid], text=True))[0]
+env_map = dict(item.split("=", 1) for item in (info.get("Config", {}).get("Env") or []) if "=" in item)
+try:
+    hold_ms = float(env_map.get("LAB_PROXY_HOLD_MS", "0"))
+except ValueError:
+    hold_ms = 0.0
+if hold_ms < 100:
+    sys.exit(f"FAIL: LAB_PROXY_HOLD_MS must remain >= 100 (got {env_map.get('LAB_PROXY_HOLD_MS')!r})")
 
 base, mark = sys.argv[1], int(sys.argv[2])
 names = {"0001": "山田 太郎", "0002": "佐藤 花子", "0003": "鈴木 一郎", "0004": "高橋 美咲",
@@ -67,6 +83,7 @@ def one(n, barrier):
     with lock:
         results.append((n, st, body, cc))
 
+t0 = time.monotonic()
 for _ in range(5):
     barrier = threading.Barrier(len(nums))
     ts = [threading.Thread(target=one, args=(n, barrier)) for n in nums]
@@ -74,7 +91,10 @@ for _ in range(5):
         t.start()
     for t in ts:
         t.join()
+elapsed = time.monotonic() - t0
 
+if elapsed < 0.50:
+    sys.exit(f"FAIL: 5 rounds finished too fast ({elapsed:.3f}s < 0.50s); hold window may have been removed")
 if len(results) != 40:
     sys.exit(f"FAIL: expected 40 responses, got {len(results)}")
 for n, st, body, cc in results:
@@ -91,7 +111,7 @@ for n, st, body, cc in results:
     others = [m for m in names.values() if m != names[n] and m in body]
     if others:
         sys.exit(f"FAIL: sim-demo-{n} response contains another subscriber's name {others}")
-print("PASS [1]: 40/40 concurrent requests (5 rounds x 8 lines) received only their own contract and this run's bill marker.")
+print(f"PASS [1]: 40/40 concurrent requests (5 rounds x 8 lines, {elapsed:.2f}s, hold={hold_ms:.0f}ms) received only their own contract.")
 PY
 
 # 回線認証の境界：鍵なし・知らない鍵・止めた回線の鍵はどれも 401（個人情報なし）
@@ -162,6 +182,33 @@ for code, path, n, name in ((c3, p3, 3, "鈴木 一郎"), (c1, p1, 1, "山田 �
 PY
 echo "PASS [2]: mismatched responses (L-0001<-L-0002, L-0005<-L-0006) were stopped with 502 and no data; unaffected and restored lines still work."
 
+# 層2の単体境界検証：片方不一致・要求番号不一致（ヘッダー/本文）・回線ID以外のPII混入時の丸め込み
+docker compose exec -T proxy python3 - <<'PY'
+import json, sys
+import proxy
+
+rid = "a" * 32
+good_body = json.dumps({"subject_line_id": "L-0001", "request_id": rid}).encode("utf-8")
+good_hdrs = {"X-Lab-Subject-Line": "L-0001", "X-Lab-Request-Id": rid}
+
+cases = [
+    ("exact_match", good_body, good_hdrs, (True, None, None)),
+    ("header_subject_only_mismatch", good_body, {"X-Lab-Subject-Line": "L-0002", "X-Lab-Request-Id": rid},
+     (False, "identity_mismatch", "L-0002")),
+    ("header_req_id_mismatch", good_body, {"X-Lab-Subject-Line": "L-0001", "X-Lab-Request-Id": "b" * 32},
+     (False, "request_id_mismatch", "<request_id_mismatch>")),
+    ("body_req_id_mismatch", json.dumps({"subject_line_id": "L-0001", "request_id": "c" * 32}).encode("utf-8"), good_hdrs,
+     (False, "request_id_mismatch", "<request_id_mismatch>")),
+    ("pii_in_subject_sanitized", json.dumps({"subject_line_id": "090-0000-0002", "request_id": rid}).encode("utf-8"), good_hdrs,
+     (False, "identity_mismatch", "<invalid>")),
+]
+for label, body, hdrs, want in cases:
+    got = proxy.check_consistency("L-0001", rid, body, hdrs)
+    if got != want:
+        sys.exit(f"FAIL [2b/{label}]: got {got!r}, expected {want!r}")
+print("PASS [2b]: consistency checker catches single-side subject mismatch, header/body request_id mismatch, and sanitizes non-line-id values.")
+PY
+
 echo "=== [3] Layer 3 (monitoring): exactly one PII-free alert per detected mix-up, none for normal traffic ==="
 docker compose exec -T db psql -U postgres -d lab_line_portal -v ON_ERROR_STOP=1 -q -t -A \
   -c "SELECT coalesce(json_agg(t ORDER BY t.alert_id)::text, '[]') FROM (SELECT * FROM lab_proxy_alerts WHERE alert_id > ${start_alert_id}) t;" \
@@ -181,7 +228,13 @@ if actual != expected:
 ids = [r["request_id"] for r in rows]
 if len(set(ids)) != 2 or not all(re.fullmatch(r"[0-9a-f]{32}", i or "") for i in ids):
     sys.exit(f"FAIL: alerts must carry distinct request ids, got {ids}")
-pii = ["山田 太郎", "佐藤 花子", "田中 健太", "伊藤 彩", "090-0000-", "サンプル区", "1990-04-01", "1992-05-12"]
+pii = [
+    "山田 太郎", "佐藤 花子", "鈴木 一郎", "高橋 美咲",
+    "田中 健太", "伊藤 彩", "渡辺 誠", "中村 陽子",
+    "090-0000-", "サンプル区", "サンプル町",
+    "1990-04-01", "1992-05-12", "1985-07-23", "1998-10-30",
+    "1979-01-15", "2001-03-08", "1988-12-24", "1995-06-19",
+]
 pii += [str(mark + n * 101) for n in range(1, 9)]
 # 要求番号（16進）・連番・時刻は目印の数字と偶然重なり得るので、それ以外の列を調べる
 scan = json.dumps([{k: v for k, v in r.items() if k not in ("request_id", "alert_id", "detected_at")} for r in rows], ensure_ascii=False)
@@ -190,9 +243,10 @@ for p in pii:
         sys.exit(f"FAIL: personal data '{p}' found in lab_proxy_alerts")
 print("PASS [3]: 2 alerts (one per mix-up) with request ids and line ids only; 0 alerts from the 40 normal requests.")
 PY
-alert_logs="$(docker compose logs --no-color proxy 2>/dev/null | grep -c 'ALERT identity_mismatch' || true)"
-if [[ "$alert_logs" -lt 2 ]]; then
-  echo "FAIL: expected ALERT lines in proxy logs, found ${alert_logs}" >&2
+after_alert_logs="$(docker compose logs --no-color proxy 2>/dev/null | grep -c 'ALERT identity_mismatch' || true)"
+new_alert_logs=$((after_alert_logs - start_alert_logs))
+if [[ "$new_alert_logs" -ne 2 ]]; then
+  echo "FAIL: expected exactly 2 new ALERT lines in proxy logs, found ${new_alert_logs} (before=${start_alert_logs}, after=${after_alert_logs})" >&2
   exit 1
 fi
 
@@ -247,11 +301,15 @@ print(f"PASS [4a]: only proxy is published (127.0.0.1:{port}); api and db sit on
 PY
 
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null
+curl -sS -m 3 -o "$TMP_DIR/direct_ready.txt" "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null
 direct_rc=$?
 set -e
 if [[ "$direct_rc" -ne 7 ]]; then
-  echo "FAIL: expected connection refused (curl rc=7) on direct port ${DIRECT_PORT}, got rc=${direct_rc}" >&2
+  if grep -q "jusnity-line-portal-lab-api" "$TMP_DIR/direct_ready.txt" 2>/dev/null; then
+    echo "FAIL: direct backend port ${DIRECT_PORT} is still exposed (lab api responded)" >&2
+  else
+    echo "FAIL: port ${DIRECT_PORT} is occupied by an unrelated process (port conflict; docker inspect confirmed lab containers do not publish it; retry with LAB_DIRECT_PORT=<free port>; curl rc=${direct_rc})" >&2
+  fi
   exit 1
 fi
 
@@ -259,9 +317,11 @@ code_a="$(curl -sS -o "$TMP_DIR/spoof_a.json" -w '%{http_code}' -m 10 -H "X-Lab-
 code_b="$(curl -sS -o "$TMP_DIR/spoof_b.json" -w '%{http_code}' -m 10 -H "X-Lab-Sim-Key: sim-demo-0003" -H "x-lab-line-id: L-0004" -H "X-Lab-Request-Id: client-chosen-id" "${BASE_URL}/api/me/contract")"
 code_c="$(curl -sS -o "$TMP_DIR/spoof_c.json" -w '%{http_code}' -m 10 -H "X-Lab-Line-Id: L-0002" "${BASE_URL}/api/me/contract")"
 code_oa="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "${BASE_URL}/openapi.json")"
-python3 - "$code_a" "$TMP_DIR/spoof_a.json" "$code_b" "$TMP_DIR/spoof_b.json" "$code_c" "$TMP_DIR/spoof_c.json" "$code_oa" <<'PY'
+code_bad_path="$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' -m 5 -H "X-Lab-Sim-Key: sim-demo-0001" "${BASE_URL}/api/..%2fready")"
+code_bad_space="$(curl -sS --path-as-is -o /dev/null -w '%{http_code}' -m 5 -H "X-Lab-Sim-Key: sim-demo-0001" "${BASE_URL}/api/me/contract%20")"
+python3 - "$code_a" "$TMP_DIR/spoof_a.json" "$code_b" "$TMP_DIR/spoof_b.json" "$code_c" "$TMP_DIR/spoof_c.json" "$code_oa" "$code_bad_path" "$code_bad_space" <<'PY'
 import json, pathlib, re, sys
-ca, pa, cb, pb, cc, pc, coa = sys.argv[1:8]
+ca, pa, cb, pb, cc, pc, coa, cbp, cbs = sys.argv[1:10]
 read = lambda p: pathlib.Path(p).read_text(encoding="utf-8")
 if ca != "200" or cb != "200":
     sys.exit(f"FAIL: spoofed-header requests with a valid line key must still return own data (got {ca}, {cb})")
@@ -276,7 +336,9 @@ if cc != "401" or json.loads(read(pc)) != {"detail": "line_authentication_requir
     sys.exit(f"FAIL: identity header without a line key must be 401, got {cc}")
 if coa != "404":
     sys.exit(f"FAIL: expected /openapi.json to be 404, got {coa}")
-print("PASS [4b]: direct port refused; client-supplied x-lab-* headers were ignored and a bare identity header got 401.")
+if cbp != "404" or cbs != "404":
+    sys.exit(f"FAIL: disallowed/encoded proxy paths must return 404 (got {cbp}, {cbs})")
+print("PASS [4b]: direct port refused; client-supplied x-lab-* headers ignored; disallowed paths rejected with 404.")
 PY
 
 after_alert_count="$(psql_q "SELECT count(*) FROM lab_proxy_alerts WHERE alert_id > ${start_alert_id};")"
