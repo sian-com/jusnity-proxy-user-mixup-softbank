@@ -3,7 +3,9 @@
 # どれか1つでも再現しなければ終了コード 1 で止まる。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+if [[ ! -f docker-compose.yml ]]; then
+  cd "$(dirname "$0")/.."
+fi
 PORT="${LAB_PORT:-23440}"
 DIRECT_PORT="${LAB_DIRECT_PORT:-23441}"
 BASE_URL="http://127.0.0.1:${PORT}"
@@ -12,7 +14,7 @@ SERVICE_ID="jusnity-line-portal-lab"
 TMP_DIR="$(mktemp -d)"
 
 psql_q() {
-  docker compose exec -T db psql -U postgres -d lab_line_portal -v ON_ERROR_STOP=1 -q -t -A -c "$1"
+  docker compose exec -T db psql -U postgres -d lab_line_portal -v ON_ERROR_STOP=1 -q -t -A -c "$1" </dev/null
 }
 
 restore_routes() {
